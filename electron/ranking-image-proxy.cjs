@@ -9,16 +9,17 @@ const MAX=4*1024*1024;
 // Public image endpoint implemented in the user's supplied website worker.
 const WEBSITE_ORIGIN="https://kanachin-app-collection.kanenao0224.workers.dev";
 function websitePosterUrl(id,preview=false){return /^lv\d{5,15}$/.test(id)?WEBSITE_ORIGIN+"/api/live-thumbnail?service=nico&id="+id+(preview?"&preview=1":""):"";}
-async function fetchRankingImage(url,fetchImpl=globalThis.fetch,websiteId="",websitePreview=false){
-  const website=Boolean(websiteId&&url===websitePosterUrl(websiteId,websitePreview));
+function homePosterUrl(id){return /^lv\d{5,15}$/.test(id)?WEBSITE_ORIGIN+"/api/home-ranking-thumbnail?service=nico&id="+id:"";}
+async function fetchRankingImage(url,fetchImpl=globalThis.fetch,websiteId="",websitePreview=false,home=false){
+  const website=Boolean(websiteId&&url===(home?homePosterUrl(websiteId):websitePosterUrl(websiteId,websitePreview)));
   const safe=website?url:safePosterUrl(url);
   if(!safe)return null;
   try{
     // Website worker follows a bounded redirect chain; revalidate every hop.
-    const signal=AbortSignal.timeout(website&&!websitePreview?45000:7000);
-    let target=website?safe+"&slot="+Math.floor(Date.now()/(websitePreview?2500:30000)):safe,r;
+    const signal=AbortSignal.timeout(home?10000:website&&!websitePreview?45000:7000);
+    let target=website&&!home?safe+"&slot="+Math.floor(Date.now()/(websitePreview?2500:30000)):safe,r;
     for(let hop=0;hop<3;hop++){
-      r=await fetchImpl(target,{redirect:"manual",signal,...(website?{cache:"no-store"}:{}),headers:{Referer:new URL(target).origin==="https://www.chikuwachan.com"?LISTING_URL:"https://live.nicovideo.jp/",Accept:"image/jpeg,image/png,image/webp,image/gif,image/avif"}});
+      r=await fetchImpl(target,{redirect:"manual",signal,...(website&&!home?{cache:"no-store"}:{}),credentials:"omit",headers:{Referer:new URL(target).origin==="https://www.chikuwachan.com"?LISTING_URL:"https://live.nicovideo.jp/",Accept:"image/jpeg,image/png,image/webp,image/gif,image/avif"}});
       if(![301,302,303,307,308].includes(r.status))break;
       const location=r.headers?.get("location");await r.body?.cancel();
       if(!location||hop===2)return null;
@@ -45,7 +46,8 @@ async function fetchRankingImage(url,fetchImpl=globalThis.fetch,websiteId="",web
   }catch{return null;}
 }
 function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websiteFallback=false}={}){
-  let allowed=new Map(),users=new Map(),channels=new Map(),topIds=new Set(),members=new Map(),posterBytes=0,revision=0;const cache=new Map(),pending=new Map(),posters=new Map(),attempted=new Map(),workingSources=new Map();
+  let allowed=new Map(),users=new Map(),channels=new Map(),topIds=new Set(),members=new Map(),sharedModes=new Map(),posterBytes=0,revision=0;
+  let homeRequests=[],homePauseUntil=0;const cache=new Map(),pending=new Map(),posters=new Map(),attempted=new Map(),workingSources=new Map();
   const POSTER_BUDGET=64*1024*1024;
   function dropPoster(id){const old=posters.get(id);if(old){posterBytes-=old.data.length;posters.delete(id);}}
   function storePoster(id,data){
@@ -57,6 +59,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
   }
   function update(rows){
     const previous=allowed,previousUsers=users,previousChannels=channels;
+    sharedModes=new Map(rows.filter(r=>["home","cloud"].includes(r.sharedRankingMode)).map(r=>[r.liveId,r.sharedRankingMode]));
     allowed=new Map(rows.map(r=>[r.liveId,new Set([r.thumbnailUrl,...(r.thumbnailCandidates||[])].map(safePosterUrl).filter(Boolean))]));
     // Newly discovered program URLs should not be suppressed by a cached failure.
     for(const [id,urls] of allowed){
@@ -89,7 +92,8 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
     const lookup=url===""||preview;
     const safe=lookup?"":safePosterUrl(url);
     if(!/^lv\d{5,15}$/.test(String(id))||!allowed.has(id)||(!lookup&&(!safe||!allowed.get(id).has(safe))))return null;
-    const membership=members.get(id);
+    const membership=members.get(id),shared=sharedModes.get(id);
+    if(preview&&shared)return topIds.has(id)?posters.get(id)?.data??null:null;
     const key=id+" "+(preview?"preview":lookup?"official":safe),old=cache.get(key),at=now();
     if(old&&at>=old.at&&at-old.at<(preview?2000:30000)){if(!preview&&old.data)storePoster(id,old.data);return old.data;}
     if(pending.has(key))return pending.get(key);
@@ -107,6 +111,26 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
         return savedUrl?fetchRankingImage(savedUrl,fetchImpl):null;
       }
       if(!lookup){const data=await fetchRankingImage(safe,fetchImpl);if(data)workingUrl=safe;return data;}
+      // Shared mode tries verified official CDN candidates first. A bounded
+      // cached Cloudflare image endpoint is used only when necessary.
+      if(shared){
+        for(const candidate of [...allowed.get(id)||[]].filter(rankingImageUrl).slice(0,2)){
+          const data=await fetchRankingImage(candidate,fetchImpl);if(data){workingUrl=candidate;return data;}
+        }
+        if(shared==="home"&&at>=homePauseUntil&&members.get(id)===membership){
+          homeRequests=homeRequests.filter(t=>at>=t&&at-t<600000);
+          // Limit public Worker traffic per app; do not fetch all 100 every refresh.
+          if(homeRequests.length<12){
+            homeRequests.push(at);
+            const wrapped=async(url,opts)=>{const response=await fetchImpl(url,opts);if([429,503].includes(response.status))homePauseUntil=now()+300000;return response;};
+            const data=await fetchRankingImage(homePosterUrl(id),wrapped,id,false,true);
+            if(data)return data;
+          }
+        }
+        // The shared server handles enrichment; never start a second per-program
+        // page/history scrape or the legacy Worker image route in this mode.
+        return null;
+      }
       // Match the reference web UI: the public program-image endpoint is
       // primary, with local official/listing/history retrieval as fallback.
       if(websiteFallback){
@@ -171,7 +195,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
   // monopolize the queue. In-flight requests share the same global four slots.
   function prefetch(){
     const at=now();
-    const candidates=[...topIds].filter(id=>!pending.has(id+" official")&&!pending.has(id+" preview")&&(!attempted.has(id)||at<attempted.get(id)||at-attempted.get(id)>=(posters.has(id)?90000:30000)))
+    const candidates=[...topIds].filter(id=>!pending.has(id+" official")&&!pending.has(id+" preview")&&(!attempted.has(id)||at<attempted.get(id)||at-attempted.get(id)>=(sharedModes.has(id)?(posters.has(id)?600000:180000):(posters.has(id)?90000:30000))))
       .sort((a,b)=>(Number(attempted.has(a))-Number(attempted.has(b)))||(Number(posters.has(a))-Number(posters.has(b)))||((attempted.get(a)||0)-(attempted.get(b)||0)));
     const jobs=[];
     for(const id of candidates.slice(0,Math.max(0,4-pending.size))){
