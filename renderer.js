@@ -1919,7 +1919,8 @@ function rankingStatusText(snapshot,visibleCount,now=Date.now()) {
     !fresh?"更新待ち / 古いデータ（録画画面で再確認）":
     (snapshot.partial?"一部取得不可 / ":"")+"取得範囲 "+total+"番組";
   const ageLabel=Number.isFinite(age)&&age>=0?" ／ "+Math.floor(age/1000)+"秒前":"";
-  return state+" ／ "+checked+ageLabel+" ／ 上位 "+topCount+"/100件 ／ 表示 "+visibleCount+"件";
+  const mode=snapshot.sharedRankingMode==="home"?"自宅サーバー（Cloudflare経由）":snapshot.sharedRankingMode==="cloud"?"Cloudflare通常（アプリ採点）":snapshot.sharedRankingMode==="local"?"アプリ独自取得":"取得元未確認";
+  return mode+" ／ "+(snapshot.sharedLimited?"共有API制限・再試行待ち ／ ":snapshot.sharedUnavailable?"共有API停止・代替取得 ／ ":"")+state+" ／ "+checked+ageLabel+" ／ 上位 "+topCount+"/100件 ／ 表示 "+visibleCount+"件";
 }
 function liveRankingLabel(snapshot, liveId, now=Date.now()) {
   const id=String(liveId||"").trim().toLowerCase();
@@ -2129,6 +2130,7 @@ function rankingMediaKey(item, now=Date.now()) {
   return JSON.stringify([item.thumbnailUrl||"",item.thumbnailCandidates||[],item.thumbnailRevision||0,fresh?item.videoFrameAt:null]);
 }
 function rankingScoreBreakdown(item) {
+  if(item.scoreMethod==="shared-home")return {summary:"自宅サーバーの総合勢い",detail:"ホームページと同じ0〜100の採点・順位を使用。各指標の配点内訳は配信されていません。"};
   const names={points:"勢い",visitors:"来場者",comments:"コメント",commentRate:"コメント増加/分",visitorRate:"来場者増加/分",activePeople:"アクティブ",adPoints:"広告",giftPoints:"ギフト"};
   const weights=item.scoreWeights||{},parts=item.scoreParts||{};
   const entries=Object.keys(names).map(key=>({key,label:names[key],weight:Number.isFinite(weights[key])?weights[key]:null,points:Number.isFinite(parts[key])?parts[key]:null}));
@@ -2139,7 +2141,7 @@ function rankingScoreBreakdown(item) {
 }
 function rankingRowKey(item, mediaKey, busy, fresh, pending, isRecording, commentState) {
   return JSON.stringify([item.liveId,item.rank,item.rankChange,item.rankNew,item.previousRank,item.rankHistory,
-    item.title,item.name,item.broadcasterId,item.startedAt,mediaKey,item.compositeScore,item.scoreCoverage,item.scoreMethod,item.scorePolicy,item.scoreParts,
+    item.title,item.name,item.broadcasterId,item.startedAt,mediaKey,item.sharedRankingMode,item.compositeScore,item.scoreCoverage,item.scoreMethod,item.scorePolicy,item.scoreParts,item.scoreProvisional,
     item.points,item.pointDelta,item.visitors,item.visitorDelta,item.comments,item.commentDelta,
     item.commentRate,item.commentRateSourceCount,item.activePeople,item.activePeopleComplete,item.publicActive10m,item.activityStatus,item.adPoints,item.giftPoints,item.giftObservedPoints,item.giftObservedCount,item.giftObservationComplete,
     busy,fresh,pending,isRecording,commentState]);
@@ -2216,7 +2218,7 @@ function renderIndependentRanking() {
   const all = rankingTopRows(rankingSnapshot.rows);
   const rows = all.filter(item => [item.title,item.name,item.liveId].some(v=>String(v||"").toLowerCase().includes(q)));
   const key = item => sort === "startedAt" ? (Date.parse(item.startedAt)||null) : item[sort];
-  rows.sort((a,b)=>(key(b)??-1)-(key(a)??-1)||a.rank-b.rank);
+  rows.sort((a,b)=>sort==="compositeScore"&&rankingSnapshot.sharedRankingMode==="home"?a.rank-b.rank:(key(b)??-1)-(key(a)??-1)||a.rank-b.rank);
   const busy = captureStopInProgress || recordStartInProgress || Boolean(recordStartedAt) ||
     videoCaptureState === "recording" || videoCaptureState === "stopping" || monitorAutoProcessing;
   for (const item of rows) {
@@ -2300,7 +2302,7 @@ function renderIndependentRanking() {
     info.appendChild(identity);
     const score=rankingCell(tr,rankingNumber(item.compositeScore),"ranking-points ranking-total-score");
     const coverage=document.createElement("small");coverage.className="ranking-delta";
-    coverage.textContent=(item.scoreMethod==="ollama"?"AI":"統計")+" · "+rankingNumber(item.scoreCoverage)+"%";
+    coverage.textContent=(item.scoreMethod==="shared-home"?"サーバー":item.scoreMethod==="ollama"?"AI":"統計")+" · "+(Number.isFinite(item.scoreCoverage)?rankingNumber(item.scoreCoverage)+"%":"未確認")+(item.scoreProvisional?"・暫定":"");
     score.appendChild(coverage);
     const breakdown=rankingScoreBreakdown(item);
     score.title=breakdown.summary+"\n"+breakdown.detail;
@@ -2328,7 +2330,7 @@ function renderIndependentRanking() {
     if(Number.isFinite(item.publicActive10m)){
       const publicNote=document.createElement("small");publicNote.className="ranking-delta";
       publicNote.textContent="公開10分 "+rankingNumber(item.publicActive10m)+"人";
-      publicNote.title="nico-ran.stream掲載値。アプリの5分間コメント観測とは別集計。";
+      publicNote.title=item.sharedRankingMode?"共有サーバーの直近10分集計。アプリの5分間コメント観測とは別集計。":"nico-ran.stream掲載値。アプリの5分間コメント観測とは別集計。";
       if(!Number.isFinite(item.activePeople))activeCell.textContent="";
       activeCell.appendChild(publicNote);
     }else if(!Number.isFinite(item.activePeople))activeCell.classList.add("ranking-missing");
