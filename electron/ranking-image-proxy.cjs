@@ -46,7 +46,7 @@ async function fetchRankingImage(url,fetchImpl=globalThis.fetch,websiteId="",web
   }catch{return null;}
 }
 function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websiteFallback=false}={}){
-  let allowed=new Map(),users=new Map(),channels=new Map(),topIds=new Set(),members=new Map(),sharedModes=new Map(),posterBytes=0,revision=0;
+  let allowed=new Map(),users=new Map(),channels=new Map(),topIds=new Set(),members=new Map(),sharedModes=new Map(),localOnly=new Set(),posterBytes=0,revision=0;
   let homeRequests=[],homePauseUntil=0;const cache=new Map(),pending=new Map(),posters=new Map(),attempted=new Map(),workingSources=new Map();
   const POSTER_BUDGET=64*1024*1024;
   function dropPoster(id){const old=posters.get(id);if(old){posterBytes-=old.data.length;posters.delete(id);}}
@@ -59,6 +59,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
   }
   function update(rows){
     const previous=allowed,previousUsers=users,previousChannels=channels;
+    localOnly=new Set(rows.filter(r=>r.suppressWebsiteThumbnail===true).map(r=>r.liveId));
     sharedModes=new Map(rows.filter(r=>["home","cloud"].includes(r.sharedRankingMode)).map(r=>[r.liveId,r.sharedRankingMode]));
     allowed=new Map(rows.map(r=>[r.liveId,new Set([r.thumbnailUrl,...(r.thumbnailCandidates||[])].map(safePosterUrl).filter(Boolean))]));
     // Newly discovered program URLs should not be suppressed by a cached failure.
@@ -107,7 +108,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
       // Website hover mode reuses only a previously successful image URL.
       // No watch-page or history lookup for every hover frame.
       if(preview){
-        if(websiteFallback&&recent&&saved.website)return fetchRankingImage(websitePosterUrl(id,true),fetchImpl,id,true);
+        if(websiteFallback&&!localOnly.has(id)&&recent&&saved.website)return fetchRankingImage(websitePosterUrl(id,true),fetchImpl,id,true);
         return savedUrl?fetchRankingImage(savedUrl,fetchImpl):null;
       }
       if(!lookup){const data=await fetchRankingImage(safe,fetchImpl);if(data)workingUrl=safe;return data;}
@@ -133,7 +134,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
       }
       // Match the reference web UI: the public program-image endpoint is
       // primary, with local official/listing/history retrieval as fallback.
-      if(websiteFallback){
+      if(websiteFallback&&!localOnly.has(id)){
         const data=await fetchRankingImage(websitePosterUrl(id),fetchImpl,id);
         if(data){workingWebsite=true;return data;}
         if(members.get(id)!==membership)return null;
