@@ -79,10 +79,14 @@ function createSharedRankingService({local,fetchImpl=globalThis.fetch,now=Date.n
       }
       failures=Math.min(4,failures+1);
       nextAt=now()+Math.max(limited?300000:MIN_POLL,MIN_POLL*2**(failures-1))+Math.max(0,Math.min(15000,Number(jitter())||0));
+      // Do not fan out to local sources during a short shared-service outage.
+      if(lastGood&&["home","cloud"].includes(lastGood.sharedRankingMode)&&now()-Date.parse(lastGood.dataAt)<=MAX_AGE){
+        snapshot={...lastGood,checkedAt:new Date(now()).toISOString(),stale:true,sharedUnavailable:true,sharedLimited:limited};return snapshot;
+      }
       try{
         const fallback=await local();
         if(!fallback?.stale&&fallback?.rows?.length){
-          snapshot={...fallback,sharedRankingMode:"local",sharedUnavailable:true,sharedLimited:limited};return snapshot;
+          lastGood=snapshot={...fallback,sharedRankingMode:"local",sharedUnavailable:true,sharedLimited:limited};return snapshot;
         }
       }catch{}
       snapshot=lastGood?{...lastGood,checkedAt:new Date(now()).toISOString(),stale:true,sharedUnavailable:true,sharedLimited:limited}:{rows:[],sources:[],dataAt:"",checkedAt:new Date(now()).toISOString(),stale:true,partial:false,sharedRankingMode:"local",sharedUnavailable:true,sharedLimited:limited};
