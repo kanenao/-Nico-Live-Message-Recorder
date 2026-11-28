@@ -118,7 +118,7 @@ function createRankingImageProxy({fetchImpl=globalThis.fetch,now=Date.now,websit
         for(const candidate of [...allowed.get(id)||[]].filter(rankingImageUrl).slice(0,2)){
           const data=await fetchRankingImage(candidate,fetchImpl);if(data){workingUrl=candidate;return data;}
         }
-        if(shared==="home"&&at>=homePauseUntil&&members.get(id)===membership){
+        if(shared==="home"&&!localOnly.has(id)&&at>=homePauseUntil&&members.get(id)===membership){
           homeRequests=homeRequests.filter(t=>at>=t&&at-t<600000);
           // Limit public Worker traffic per app; do not fetch all 100 every refresh.
           if(homeRequests.length<12){
