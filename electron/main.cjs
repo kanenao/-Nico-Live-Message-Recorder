@@ -2972,6 +2972,7 @@ const getIndependentLiveRanking = createRankingService({ enrichDetails: true,bac
   const active=provider&&commentWriter&&!captureStopPromise&&!commentFinalizing&&!timeshiftCommentFetchActive?rankingActivity.snapshot(liveId):null;
   return active??rankingObserver.snapshot(liveId)?.activity??null;
 } });
+const getSharedLiveRanking=require("./shared-ranking.cjs").createSharedRankingService({local:getIndependentLiveRanking});
 const rankingObserver=require("./ranking-observer.cjs").createRankingObserver({limit:10,startsPerSync:2,createProvider:async liveId=>{
   const {NiconicoProvider}=await import("nicomget");
   return new NiconicoProvider({liveId,fetchBacklog:false,maxRetries:0});
@@ -2985,8 +2986,9 @@ ipcMain.handle("ranking:list", async (_event,options={}) => {
   const observe=options?.observe===true;
   if(!observe)stopRankingObservation();
   const epoch=rankingObserverEpoch;
-  const snapshot=await getIndependentLiveRanking();
-  const observing=observe&&epoch===rankingObserverEpoch&&!isQuitting&&!snapshot.stale;
+  const snapshot=await getSharedLiveRanking();
+  const shared=snapshot.sharedRankingMode==="home"||snapshot.sharedRankingMode==="cloud";
+  const observing=!shared&&observe&&epoch===rankingObserverEpoch&&!isQuitting&&!snapshot.stale;
   if(observing)rankingObserver.sync(snapshot.rows,provider&&commentWriter?currentLiveId:"");
   else if(epoch===rankingObserverEpoch)rankingObserver.stop();
   const frameSession={active:liveArticleSessionActive&&Boolean(provider&&commentWriter)&&!captureStopPromise&&!commentFinalizing,liveId:currentLiveId,source:liveArticleVideoSource,frames:liveArticleFrames};
@@ -2995,7 +2997,7 @@ ipcMain.handle("ranking:list", async (_event,options={}) => {
     const observed=observing?rankingObserver.snapshot(row.liveId):null;
     const measured=activity??observed?.activity;
     const frame=selectRankingVideoFrame(row.liveId,frameSession);
-    return {...row,adPoints:measured?.adPoints??row.adPoints??null,giftPoints:measured?.giftPoints??row.giftPoints??null,thumbnailUrl:row.thumbnailUrl||observed?.thumbnailUrl||"",activePeople:measured?.count??null,activePeopleComplete:measured?.complete??false,activityStatus:activity?"recording":observed?.status??(observing?"outside":"disabled"),giftObservedPoints:measured?.giftObservedPoints??null,giftObservedCount:measured?.giftObservedCount??null,giftObservationComplete:measured?.giftObservationComplete??false,videoFrame:frame?.image??null,videoFrameAt:frame?.capturedAt??null};
+    return {...row,suppressWebsiteThumbnail:snapshot.sharedUnavailable===true,adPoints:shared?row.adPoints??null:measured?.adPoints??row.adPoints??null,giftPoints:shared?row.giftPoints??null:measured?.giftPoints??row.giftPoints??null,thumbnailUrl:row.thumbnailUrl||observed?.thumbnailUrl||"",activePeople:measured?.count??null,activePeopleComplete:measured?.complete??false,activityStatus:shared?"shared":activity?"recording":observed?.status??(observing?"outside":"disabled"),giftObservedPoints:measured?.giftObservedPoints??null,giftObservedCount:measured?.giftObservedCount??null,giftObservationComplete:measured?.giftObservationComplete??false,videoFrame:frame?.image??null,videoFrameAt:frame?.capturedAt??null};
   });
   rankingImageProxy.update(rows);
   if(options?.thumbnails===true&&!snapshot.stale&&!isQuitting)void rankingImageProxy.prefetch().catch(()=>{});
