@@ -2293,7 +2293,7 @@ function renderIndependentRanking() {
     picture.title="番組映像プレビューを開く";
     picture.setAttribute("role","button");picture.tabIndex=0;
     const openPicture=()=>Promise.resolve().then(()=>api.openLivePreview(item.liveId)).catch(error=>showToast(error.message||"プレビューを開けませんでした。",true));
-    attachRankingHoverPreview(picture,item.liveId);
+    if(!item.sharedRankingMode)attachRankingHoverPreview(picture,item.liveId);
     picture.addEventListener("click",openPicture);
     picture.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();openPicture();}});
     }
