@@ -72,7 +72,7 @@ test("settings and broadcaster monitor controls are present in the Japanese UI",
 });
 
 test("saved monitor user IDs are validated with a numeric pattern", () => {
-  assert.ok(main.includes("/^\\d{5,}$/"), "saved numeric user IDs must load after restart");
+  assert.match(main, /targets\.map\(normalizeStoredMonitorTarget\)/);
   assert.ok(!main.includes("/^\\\\d{5,}$/"), "the digit pattern must not match a literal backslash");
   assert.ok(main.includes("stopMonitor();"), "monitor timer must stop during app shutdown");
 });
@@ -93,9 +93,9 @@ test("automatic monitor recording is queued instead of interrupting an active re
 test("monitor prefers the authenticated follow-list API and retains public-history fallback", () => {
   assert.match(main, /fetchFollowingOnAirPrograms\(cookieHeader\)/);
   assert.match(main, /session\.fromPartition\("persist:nico-auth"\)/);
-  assert.match(main, /const historyTargets = enabledTargets\.filter\(\(target\) => !followedLiveByUser\.has\(target\.userId\)\)/);
+  assert.match(main, /const historyTargets = enabledTargets\.filter\(target =>/);
   assert.match(main, /fetchUserBroadcastStatus\(target\.userId\)/);
-  assert.match(main, /const history = followedProgram \? null : historyByUser\.get\(target\.userId\)/);
+  assert.match(main, /const history = historyByUser\.get\(target\.userId\)/);
   assert.match(main, /isFollowerOnly: Boolean\(live && live\.isFollowerOnly\)/);
   assert.match(main, /\[10, 15, 30, 60, 120, 300\]/);
   assert.match(html, /<option value="10"(?: selected)?>10秒（最速・推奨）<\/option>/);
@@ -364,9 +364,9 @@ test("Kick-inspired dashboard lists live broadcaster metadata and elapsed time",
   assert.match(renderer, /function formatBroadcastStart\(/);
   assert.match(renderer, /function formatBroadcastElapsed\(/);
   assert.match(renderer, /window\.setInterval\(updateLiveElapsedLabels, 1000\)/);
-  assert.match(main, /startedAt,\s*endedAt,/);
+  assert.match(main, /startedAt: normalizeMonitorDate\(program\.beginTime/);
   assert.match(main, /watchPageUrl:/);
-  assert.match(main, /normalizeMonitorDate\(live\.beginTime/);
+  assert.match(main, /endedAt: normalizeMonitorDate\(program\.endTime/);
   assert.match(html, /LIVE一覧から録画開始・記事閲覧・記事作成ができます/);
 });
 
@@ -517,8 +517,8 @@ test("feature navigation is grouped and every feature page has a dedicated view"
 
 test("monitor resumes detection when a stream is still live after an app restart", () => {
   assert.match(main, /const monitorObservedLiveIds = new Map\(\)/);
-  assert.match(main, /const previouslyObservedLiveId = monitorObservedLiveIds\.get\(target\.userId\)/);
-  assert.match(main, /previouslyObservedLiveId !== live\.liveId/);
+  assert.match(main, /const previouslyObserved = monitorObservedLiveIds\.get\(target\.userId\)/);
+  assert.match(main, /previouslyObserved\.has\(program\.liveId\)/);
   assert.doesNotMatch(main, /live && target\.lastProgramId !== live\.liveId/);
   assert.match(main, /pendingDetections: monitorPendingDetections\.splice/);
   assert.match(renderer, /result\.pendingDetections\.forEach\(handleMonitorLiveDetected\)/);
@@ -526,8 +526,8 @@ test("monitor resumes detection when a stream is still live after an app restart
 });
 
 test("automatic capture failure clears the live detection gate for retry", () => {
-  assert.match(main, /if \(target\) monitorObservedLiveIds\.delete\(userId\)/);
-  assert.match(renderer, /monitorHandledDetections\.delete\(String\(target\.userId/);
+  assert.match(main, /observed\.delete\(liveId\)/);
+  assert.match(renderer, /monitorHandledDetections\.delete\(String\(target\.liveId/);
   assert.match(renderer, /api\.startCapture\(liveId, monitorSettings\.quality/);
 });
 

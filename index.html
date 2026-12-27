@@ -19,7 +19,7 @@
         </div>
       </div>
       <div class="top-actions">
-        <span class="version" id="version">v1.2.1-beta.172</span>
+        <span class="version" id="version">v1.2.1-beta.173</span>
         <button class="button button-quiet button-small" id="check-update-button" type="button">更新を確認</button>
         <button class="button button-quiet button-small" id="settings-button" type="button">⚙ 設定</button>
         <button class="button button-quiet" id="login-button">ニコニコにログイン</button>
@@ -87,7 +87,7 @@
         <div class="sidebar-bottom">
           <div class="side-label">β版の注意</div>
           <p>映像は配信ストリームから直接保存します。画面キャプチャは使用しません。</p>
-          <div class="small-version">BUILD <span id="build-version">1.2.1-beta.172</span></div>
+          <div class="small-version">BUILD <span id="build-version">1.2.1-beta.173</span></div>
         </div>
       </aside>
 
@@ -252,7 +252,7 @@
           <div class="panel-heading monitor-heading">
             <div>
               <div class="eyebrow">BROADCAST MONITOR</div>
-              <h2>録画したい配信者を監視</h2>
+              <h2>配信者・チャンネル・予約枠の監視</h2>
             </div>
             <div class="monitor-controls">
               <span class="monitor-state" id="monitor-state">監視停止中</span>
@@ -262,8 +262,8 @@
           </div>
           <div class="monitor-add-row">
             <label class="monitor-input-field">
-              <span>ユーザーID / ユーザーページURL</span>
-              <input id="monitor-user-id" type="text" placeholder="例：48495285 または https://www.nicovideo.jp/user/48495285">
+              <span>ユーザーID・ch ID・lv ID / ページURL</span>
+              <input id="monitor-user-id" type="text" placeholder="例：48495285 / ch12345 / lv123456789">
             </label>
             <label class="monitor-input-field monitor-name-field">
               <span>表示名（任意）</span>
@@ -271,8 +271,9 @@
             </label>
             <button class="button button-primary" id="monitor-add-button" type="button">監視リストに追加</button>
           </div>
+          <p class="hint">ユーザー・チャンネルURL（ch＋数字）または番組URL（lv＋数字）を登録できます。予約枠は放送開始を確認して自動録画（設定で有効時）。同時録画は1番組で、放送終了済みの待機番組は開始しません。</p>
           <div class="monitor-summary">
-            <span>登録ユーザー：<strong id="monitor-count">0</strong></span>
+            <span>登録監視対象：<strong id="monitor-count">0</strong></span>
             <span id="monitor-last-check">最終確認：未確認</span>
           </div>
           <div class="monitor-target-list" id="monitor-target-list">
@@ -706,7 +707,7 @@
           <div class="version-update-summary">
             <div class="settings-version-row">
               <span>インストール中のバージョン</span>
-              <strong id="app-current-version">v1.2.1-beta.172</strong>
+              <strong id="app-current-version">v1.2.1-beta.173</strong>
               <small>このPCのアプリ</small>
             </div>
             <div class="settings-version-row settings-latest-version" id="settings-latest-version-row">
@@ -892,7 +893,7 @@
         </section>
 
         <footer class="footer">
-          <span>Nico Live Message Recorder <span id="footer-version">v1.2.1-beta.172</span></span>
+          <span>Nico Live Message Recorder <span id="footer-version">v1.2.1-beta.173</span></span>
           <span id="notice">画面キャプチャは使用せず、配信データをこのPC内に直接保存します。</span>
         </footer>
       </main>

@@ -37,7 +37,7 @@ function parseTimeshiftWatchPage(html, liveId) {
   }
   const program = props && props.program || {};
   const supplier = program.supplier || {};
-  const rawBegin = program.beginTime;
+  const rawBegin = program.beginTime ?? program.schedule?.beginTime;
   const beginSeconds = rawBegin && typeof rawBegin === "object" && typeof rawBegin.toNumber === "function"
     ? rawBegin.toNumber() : Number(rawBegin);
   const beginAt = Number.isFinite(beginSeconds) && beginSeconds > 0
@@ -47,6 +47,16 @@ function parseTimeshiftWatchPage(html, liveId) {
     ? props.site.relive.webSocketUrl : "";
   return {
     liveId: String(liveId || ""),
+    actualLiveId: (() => {
+      const raw = program.nicoliveProgramId ?? program.id?.value ?? program.id;
+      if (raw == null || raw === "") return "";
+      const id = String(raw).toLowerCase();
+      return /^lv\d{5,15}$/.test(id) ? id : /^\d{5,15}$/.test(id) ? "lv" + id : "invalid";
+    })(),
+    programStatus: String(program.schedule?.status || program.status || program.liveStatus || ""),
+    monitorBeginAt: program.schedule?.beginTime ?? program.beginTime ?? program.beginAt ?? "",
+    endAt: program.schedule?.endTime || program.endTime || program.endAt || "",
+
     title: String(program.title || ""),
     beginAt,
     webSocketUrl,
