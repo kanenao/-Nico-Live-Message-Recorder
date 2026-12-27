@@ -56,7 +56,7 @@ const {
 const { fetchTimeshiftProgramPage, fetchTimeshiftArchive } = require("./timeshift-comments.cjs");
 const { autoUpdater } = require("electron-updater");
 const { explainUpdateError } = require("./update-diagnostics.cjs");
-const { normalizeNicoUserId, normalizeMonitorDate, fetchUserBroadcastStatus, fetchFollowingOnAirPrograms, fetchNicoUserName, mapWithConcurrency } = require("./monitor.cjs");
+const { normalizeMonitorTargetId, normalizeStoredMonitorTarget, monitorTargetKind, fetchMonitorProgramStatus, normalizeMonitorDate, fetchUserBroadcastStatus, fetchFollowingOnAirPrograms, fetchNicoUserName, mapWithConcurrency } = require("./monitor.cjs");
 const {
   compareReleaseVersions,
   fetchLatestWindowsRelease,
@@ -167,6 +167,7 @@ let retryUpdatePromise = null;
 let automaticUpdateRetryUsed = false;
 let monitorTimer = null;
 let monitorRunning = false;
+let monitorGeneration = 0;
 let monitorChecking = false;
 let monitorLastCheckAt = null;
 const monitorTargetStatuses = new Map();
@@ -2493,14 +2494,8 @@ function getMonitorSettings() {
     notifyOnLive: stored.notifyOnLive !== false,
     aiArticleEnabled: stored.aiArticleEnabled !== false,
     aiArticleModel: typeof stored.aiArticleModel === "string" && stored.aiArticleModel.trim() ? stored.aiArticleModel.trim().slice(0, 100) : "qwen2.5:3b",
-    targets: targets
-      .filter((target) => target && /^\d{5,}$/.test(String(target.userId || "")))
-      .map((target) => ({
-        userId: String(target.userId),
-        name: String(target.name || "").slice(0, 80),
-        enabled: target.enabled !== false,
-        lastProgramId: String(target.lastProgramId || "")
-      }))
+    targets: [...new Map(targets.map(normalizeStoredMonitorTarget).filter(Boolean)
+      .map(target => [target.userId, target])).values()]
   };
 }
 
@@ -2655,7 +2650,7 @@ function queueMonitorDetection(payload) {
   while (monitorPendingDetections.length > 100) monitorPendingDetections.shift();
 
   if (getMonitorSettings().notifyOnLive) {
-    const broadcaster = String(payload.displayName || payload.name || ("ユーザー " + payload.userId)).slice(0, 80);
+    const broadcaster = String(payload.displayName || payload.name || monitorTargetLabel(payload.userId)).slice(0, 80);
     const title = payload.title ? String(payload.title).slice(0, 120) : "";
     const body = broadcaster + " が配信を開始しました。" +
       (title ? "\n" + title : "") +
@@ -2673,7 +2668,7 @@ function notifyMonitorRecordingResult(result) {
 
   const liveId = String(result.liveId || "").slice(0, 32);
   if (!/^lv\d{5,}$/.test(liveId)) return { shown: false, reason: "invalid-live-id" };
-  const userId = String(result.userId || "").replace(/\D/g, "").slice(0, 24);
+  const userId = String(result.userId || "").slice(0, 24);
   const key = (userId || "unknown") + ":" + liveId;
   const broadcaster = String(result.name || (userId ? "ユーザー " + userId : "配信者")).slice(0, 80);
   const detail = String(result.message || "").replace(/[\r\n]+/g, " ").slice(0, 220);
@@ -2757,9 +2752,16 @@ async function resolveMonitorUserName(target, followedProgram, latestProgram) {
   return resolvedName.slice(0, 80);
 }
 
+function monitorTargetLabel(id) {
+  const kind = monitorTargetKind(id);
+  return (kind === "channel" ? "チャンネル " : kind === "program" ? "予約番組 " : "ユーザー ") + id;
+}
+
 async function checkMonitoredUsers() {
   if (!monitorRunning || monitorChecking) return;
   monitorChecking = true;
+  const generation = monitorGeneration;
+  const active = () => monitorRunning && generation === monitorGeneration;
   monitorLastCheckAt = new Date().toISOString();
   sendMonitorState("checking", { checkedAt: monitorLastCheckAt });
 
@@ -2768,29 +2770,44 @@ async function checkMonitoredUsers() {
     const enabledTargets = config.targets.filter((item) => item.enabled);
     const targetIds = new Set(enabledTargets.map((item) => item.userId));
     const followedLiveByUser = new Map();
+    let cookieHeader = "";
 
-    // Prefer the authenticated follow-list API so follower-only streams are detected too.
+    // Prefer the authenticated follow-list API for on-air user streams.
     try {
-      const cookieHeader = await getNicoCookieHeader();
+      cookieHeader = await getNicoCookieHeader();
       if (cookieHeader) {
         const followedPrograms = await fetchFollowingOnAirPrograms(cookieHeader);
         for (const program of followedPrograms) {
-          if (program.providerId && targetIds.has(program.providerId) &&
-              !followedLiveByUser.has(program.providerId)) {
-            followedLiveByUser.set(program.providerId, program);
+          const providerId = String(program.providerId || "");
+          // Never use a channel's numeric ID as a user ID.
+          const channel = program.providerType === "channel" || (!program.providerType && (/^ch\d+$/i.test(providerId) ||
+            /^ch\d+$/i.test(program.socialGroupId)));
+          const id = channel ? "ch" + (String(program.socialGroupId).match(/^ch(\d+)$/i)?.[1] || providerId.replace(/^ch/i, "")) : providerId;
+          if ((!program.providerType || ["user", "channel"].includes(program.providerType)) &&
+              targetIds.has(id)) {
+            const items = followedLiveByUser.get(id) || [];
+            items.push(program);
+            followedLiveByUser.set(id, items);
           }
         }
       }
     } catch (error) {
       console.warn("Followed-program API unavailable; falling back to public history:", error);
     }
+    if (!active()) return;
 
-    // Query public history for non-followed targets concurrently, bounded to four requests.
-    // Process the resulting statuses in list order so app-settings writes remain predictable.
-    const historyTargets = enabledTargets.filter((target) => !followedLiveByUser.has(target.userId));
+    // Channel history is also queried while followed/live so scheduled slots and
+    // concurrent broadcasts can be discovered. Direct slots use their watch page.
+    const historyTargets = enabledTargets.filter(target =>
+      monitorTargetKind(target.userId) !== "user" || !followedLiveByUser.has(target.userId));
     const historyResults = await mapWithConcurrency(historyTargets, 4, async (target) => {
       try {
-        return { userId: target.userId, result: await fetchUserBroadcastStatus(target.userId) };
+        const result = monitorTargetKind(target.userId) === "program"
+          ? await fetchMonitorProgramStatus(target.userId, id => fetchTimeshiftProgramPage(id, cookieHeader, {
+              timeoutMs: 6500, fetchImpl: (url, options) => fetch(url, { ...options, redirect: "error" })
+            }))
+          : await fetchUserBroadcastStatus(target.userId);
+        return { userId: target.userId, result };
       } catch (error) {
         return { userId: target.userId, error };
       }
@@ -2798,109 +2815,87 @@ async function checkMonitoredUsers() {
     const historyByUser = new Map(historyResults.map((item) => [item.userId, item]));
 
     for (const target of enabledTargets) {
-      if (!monitorRunning) break;
+      if (!active()) break;
+      // The target may have been deleted while a network request was in flight.
+      if (!getMonitorSettings().targets.some(item => item.enabled && item.userId === target.userId)) continue;
       try {
-        const followedProgram = followedLiveByUser.get(target.userId);
-        const history = followedProgram ? null : historyByUser.get(target.userId);
-        if (history && history.error) throw history.error;
-        const result = history ? history.result : null;
-        const live = followedProgram
-          ? {
-              liveId: followedProgram.liveId,
-              title: followedProgram.title,
-              status: "ON_AIR",
-              isFollowerOnly: followedProgram.isFollowerOnly,
-              beginTime: followedProgram.beginAt
-            }
-          : result.live;
-        const latest = result ? result.latest : null;
-        const providerName = String(
-          (followedProgram && followedProgram.providerName) ||
-          (latest && latest.providerName) || ""
-        ).trim();
+        const kind = monitorTargetKind(target.userId);
+        const followed = followedLiveByUser.get(target.userId) || [];
+        const followedProgram = followed[0] || null;
+        const history = historyByUser.get(target.userId);
+        if (history?.error && !followed.length) throw history.error;
+        const result = history?.result;
+        const livePrograms = [...new Map([
+          ...(result?.lives || []),
+          ...followed.map(program => ({ ...program, status: "ON_AIR", isLive: true,
+            beginTime: program.beginAt, endTime: program.endedAt }))
+        ].map(program => [program.liveId, program])).values()];
+        const live = livePrograms[0] || null;
+        const upcoming = result?.upcoming || [];
+        const latest = result?.latest || null;
+        const providerName = String(followedProgram?.providerName || live?.providerName ||
+          latest?.providerName || "").trim();
         const savedName = String(target.name || "").trim();
-        const displayName = (providerName ||
-          (savedName && !/^ユーザー \d+$/.test(savedName)
-            ? savedName : "ユーザー " + target.userId)).slice(0, 80);
-        const checkedAt = result ? result.checkedAt : new Date().toISOString();
+        const fallbackName = monitorTargetLabel(target.userId);
+        const displayName = (providerName || savedName || fallbackName).slice(0, 80);
+        const checkedAt = result?.checkedAt || new Date().toISOString();
 
-        // A profile lookup is useful for labels/folder names, but must never delay
-        // the immediate video + comment capture triggered by an on-air result.
-        if (!providerName && (!savedName || /^ユーザー \d+$/.test(savedName))) {
+        if (kind === "user" && !providerName && (!savedName || /^ユーザー \d+$/.test(savedName))) {
           void resolveMonitorUserName(target, followedProgram, latest).then((resolvedName) => {
             const currentStatus = monitorTargetStatuses.get(target.userId);
-            if (!resolvedName || !currentStatus || currentStatus.checkedAt !== checkedAt) return;
+            if (!active() || !resolvedName || !currentStatus || currentStatus.checkedAt !== checkedAt) return;
             currentStatus.name = resolvedName;
-            monitorTargetStatuses.set(target.userId, currentStatus);
             send("monitor:target-status", currentStatus);
-          }).catch((error) => {
-            console.warn("Background broadcaster-name lookup failed:", target.userId, error);
-          });
+          }).catch((error) => console.warn("Background broadcaster-name lookup failed:", target.userId, error));
         }
-        const source = followedProgram ? "フォロー中番組API" : "公開放送履歴API";
-        const startedAt = live ? normalizeMonitorDate(live.beginTime || live.startedAt) : "";
-        const endedAt = live ? normalizeMonitorDate(live.endTime || live.endedAt) : "";
+        const source = kind === "program" ? "個別番組ページ" : followedProgram ? "フォロー中番組API" : "公開放送履歴API";
+        const enrichLive = program => ({
+          liveId: program.liveId, title: program.title, isLive: true,
+          startedAt: normalizeMonitorDate(program.beginTime || program.startedAt),
+          endedAt: normalizeMonitorDate(program.endTime || program.endedAt),
+          watchPageUrl: "https://live.nicovideo.jp/watch/" + program.liveId,
+          isFollowerOnly: Boolean(program.isFollowerOnly),
+          detectionSource: source, name: program.providerName || displayName,
+          userId: target.userId, targetKind: kind,
+          broadcasterId: kind === "user" ? target.userId : kind === "program" ? (program.broadcasterId || "") : ""
+        });
+        const onAir = livePrograms.map(enrichLive);
         const status = {
-          userId: target.userId,
-          name: displayName,
-          isLive: Boolean(live),
-          liveId: live ? live.liveId : "",
-          title: live ? live.title : (latest ? latest.title : ""),
-          programStatus: live ? live.status : (latest ? latest.status : ""),
-          startedAt,
-          endedAt,
-          watchPageUrl: live
-            ? (followedProgram && followedProgram.watchPageUrl
-              ? followedProgram.watchPageUrl
-              : "https://live.nicovideo.jp/watch/" + live.liveId)
-            : "",
-          detectionSource: live ? source : "",
+          userId: target.userId, targetKind: kind, name: displayName,
+          isLive: Boolean(live), liveId: "", title: latest?.title || "",
+          programStatus: live?.status || latest?.status || "",
+          ...(onAir[0] || {}),
+          livePrograms: onAir,
+          upcoming: upcoming.filter(program => !onAir.some(item => item.liveId === program.liveId))
+            .map(program => ({ liveId: program.liveId, title: program.title, startedAt: program.startedAt })),
+          isEnded: kind === "program" && Boolean(latest?.isEnded),
           isFollowerOnly: Boolean(live && live.isFollowerOnly),
-          checkedAt,
-          error: ""
+          checkedAt, error: "",
+          partial: Boolean(history?.error)
         };
         monitorTargetStatuses.set(target.userId, status);
         send("monitor:target-status", status);
 
-        if (!live) {
-          monitorObservedLiveIds.delete(target.userId);
-          continue;
-        }
-
-        // In-memory observation, not the persisted lastProgramId, gates each live event.
-        // A process restart therefore detects an already-on-air show and resumes auto-capture.
-        const previouslyObservedLiveId = monitorObservedLiveIds.get(target.userId) || "";
-        monitorObservedLiveIds.set(target.userId, live.liveId);
-        if (previouslyObservedLiveId !== live.liveId) {
+        const previouslyObserved = monitorObservedLiveIds.get(target.userId) || new Set();
+        monitorObservedLiveIds.set(target.userId, new Set(onAir.map(program => program.liveId)));
+        for (const program of onAir) {
+          if (previouslyObserved.has(program.liveId)) continue;
+          // Persist registration; an in-memory gate allows recording after an app restart.
           const updated = getMonitorSettings();
-          const match = updated.targets.find((item) => item.userId === target.userId);
-          if (match && match.lastProgramId !== live.liveId) {
-            match.lastProgramId = live.liveId;
+          const match = updated.targets.find(item => item.userId === target.userId);
+          if (!match || !match.enabled) continue;
+          if (match.lastProgramId !== program.liveId) {
+            match.lastProgramId = program.liveId;
             writeAppSettings({ monitor: updated });
           }
-          queueMonitorDetection({
-            userId: target.userId,
-            name: displayName,
-            displayName,
-            broadcasterId: target.userId,
-            liveId: live.liveId,
-            title: live.title,
-            startedAt,
-            watchPageUrl: status.watchPageUrl,
-            source,
-            isFollowerOnly: Boolean(live.isFollowerOnly),
-            detectedAt: checkedAt
-          });
+          queueMonitorDetection({ ...program, name: program.name, displayName: program.name,
+            source, detectedAt: checkedAt });
         }
       } catch (error) {
         const status = {
-          userId: target.userId,
-          name: target.name,
-          isLive: false,
-          liveId: "",
-          title: "",
-          checkedAt: new Date().toISOString(),
-          error: error && error.message ? error.message : String(error)
+          userId: target.userId, targetKind: monitorTargetKind(target.userId),
+          name: target.name || monitorTargetLabel(target.userId), isLive: false, liveId: "", title: "",
+          checkedAt: new Date().toISOString(), error: error?.message || String(error)
         };
         monitorTargetStatuses.set(target.userId, status);
         send("monitor:target-status", status);
@@ -2943,9 +2938,10 @@ function startMonitor() {
   const config = getMonitorSettings();
   if (monitorRunning) return getMonitorState();
   if (!config.targets.some((target) => target.enabled)) {
-    throw new Error("監視するユーザーを先に登録してください。");
+    throw new Error("監視するユーザー・チャンネル・予約番組を先に登録してください。");
   }
   monitorRunning = true;
+  monitorGeneration++;
   syncMonitorPowerSaveBlocker();
   sendMonitorState("running", { checkedAt: monitorLastCheckAt });
   checkMonitoredUsers().catch((error) => {
@@ -2958,6 +2954,8 @@ function startMonitor() {
 
 function stopMonitor() {
   monitorRunning = false;
+  monitorGeneration++;
+  monitorPendingDetections.length = 0;
   if (monitorTimer) clearTimeout(monitorTimer);
   monitorTimer = null;
   monitorObservedLiveIds.clear();
@@ -2972,6 +2970,7 @@ const getIndependentLiveRanking = createRankingService({ enrichDetails: true,bac
   const active=provider&&commentWriter&&!captureStopPromise&&!commentFinalizing&&!timeshiftCommentFetchActive?rankingActivity.snapshot(liveId):null;
   return active??rankingObserver.snapshot(liveId)?.activity??null;
 } });
+const getSharedLiveRanking=require("./shared-ranking.cjs").createSharedRankingService({local:getIndependentLiveRanking});
 const rankingObserver=require("./ranking-observer.cjs").createRankingObserver({limit:10,startsPerSync:2,createProvider:async liveId=>{
   const {NiconicoProvider}=await import("nicomget");
   return new NiconicoProvider({liveId,fetchBacklog:false,maxRetries:0});
@@ -2985,8 +2984,9 @@ ipcMain.handle("ranking:list", async (_event,options={}) => {
   const observe=options?.observe===true;
   if(!observe)stopRankingObservation();
   const epoch=rankingObserverEpoch;
-  const snapshot=await getIndependentLiveRanking();
-  const observing=observe&&epoch===rankingObserverEpoch&&!isQuitting&&!snapshot.stale;
+  const snapshot=await getSharedLiveRanking();
+  const shared=snapshot.sharedRankingMode==="home"||snapshot.sharedRankingMode==="cloud";
+  const observing=!shared&&observe&&epoch===rankingObserverEpoch&&!isQuitting&&!snapshot.stale;
   if(observing)rankingObserver.sync(snapshot.rows,provider&&commentWriter?currentLiveId:"");
   else if(epoch===rankingObserverEpoch)rankingObserver.stop();
   const frameSession={active:liveArticleSessionActive&&Boolean(provider&&commentWriter)&&!captureStopPromise&&!commentFinalizing,liveId:currentLiveId,source:liveArticleVideoSource,frames:liveArticleFrames};
@@ -2995,7 +2995,7 @@ ipcMain.handle("ranking:list", async (_event,options={}) => {
     const observed=observing?rankingObserver.snapshot(row.liveId):null;
     const measured=activity??observed?.activity;
     const frame=selectRankingVideoFrame(row.liveId,frameSession);
-    return {...row,adPoints:measured?.adPoints??row.adPoints??null,giftPoints:measured?.giftPoints??row.giftPoints??null,thumbnailUrl:row.thumbnailUrl||observed?.thumbnailUrl||"",activePeople:measured?.count??null,activePeopleComplete:measured?.complete??false,activityStatus:activity?"recording":observed?.status??(observing?"outside":"disabled"),giftObservedPoints:measured?.giftObservedPoints??null,giftObservedCount:measured?.giftObservedCount??null,giftObservationComplete:measured?.giftObservationComplete??false,videoFrame:frame?.image??null,videoFrameAt:frame?.capturedAt??null};
+    return {...row,suppressWebsiteThumbnail:snapshot.sharedUnavailable===true,adPoints:shared?row.adPoints??null:measured?.adPoints??row.adPoints??null,giftPoints:shared?row.giftPoints??null:measured?.giftPoints??row.giftPoints??null,thumbnailUrl:row.thumbnailUrl||observed?.thumbnailUrl||"",activePeople:measured?.count??null,activePeopleComplete:measured?.complete??false,activityStatus:shared?"shared":activity?"recording":observed?.status??(observing?"outside":"disabled"),giftObservedPoints:measured?.giftObservedPoints??null,giftObservedCount:measured?.giftObservedCount??null,giftObservationComplete:measured?.giftObservationComplete??false,videoFrame:frame?.image??null,videoFrameAt:frame?.capturedAt??null};
   });
   rankingImageProxy.update(rows);
   if(options?.thumbnails===true&&!snapshot.stale&&!isQuitting)void rankingImageProxy.prefetch().catch(()=>{});
@@ -3010,7 +3010,7 @@ function resolvePublicRankingUser(liveId){
 ipcMain.handle("ranking:resolve-monitor", async (_event, liveId) => resolvePublicRankingUser(liveId));
 ipcMain.handle("ranking:open-user-profile", async (_event, liveId) => {
   const {userId}=await resolvePublicRankingUser(liveId);
-  const profileUrl=nicoUserPageUrl(userId);
+  const profileUrl=monitorTargetKind(userId) === "channel" ? "https://ch.nicovideo.jp/" + userId : nicoUserPageUrl(userId);
   if(!profileUrl)throw new Error("公式のユーザーページを確認できませんでした。");
   await shell.openExternal(profileUrl);
   return {opened:true};
@@ -3041,10 +3041,10 @@ ipcMain.handle("monitor:save-settings", (_event, values) => saveMonitorSettings(
 ipcMain.handle("monitor:notify-recording-result", (_event, result) => notifyMonitorRecordingResult(result));
 
 ipcMain.handle("monitor:add-target", (_event, input) => {
-  const userId = normalizeNicoUserId(input && input.userId);
+  const userId = normalizeMonitorTargetId(input && input.userId);
   const config = getMonitorSettings();
   const existing = config.targets.find((target) => target.userId === userId);
-  if (existing) throw new Error("このユーザーはすでに監視リストに登録されています。");
+  if (existing) throw new Error("この監視対象はすでに登録されています。");
   config.targets.push({
     userId,
     name: String(input && input.name || "").trim().slice(0, 80),
@@ -3057,7 +3057,7 @@ ipcMain.handle("monitor:add-target", (_event, input) => {
 });
 
 ipcMain.handle("monitor:remove-target", (_event, rawUserId) => {
-  const userId = normalizeNicoUserId(rawUserId);
+  const userId = normalizeMonitorTargetId(rawUserId);
   const config = getMonitorSettings();
   config.targets = config.targets.filter((target) => target.userId !== userId);
   writeAppSettings({ monitor: config });
@@ -3073,7 +3073,7 @@ ipcMain.handle("monitor:start", () => startMonitor());
 ipcMain.handle("monitor:stop", () => stopMonitor());
 
 ipcMain.handle("monitor:retry-target", (_event, input) => {
-  const userId = normalizeNicoUserId(input && input.userId);
+  const userId = normalizeMonitorTargetId(input && input.userId);
   const liveId = String(input && input.liveId || "");
   const config = getMonitorSettings();
   const target = config.targets.find((item) => item.userId === userId);
@@ -3081,7 +3081,11 @@ ipcMain.handle("monitor:retry-target", (_event, input) => {
     target.lastProgramId = "";
     writeAppSettings({ monitor: config });
   }
-  if (target) monitorObservedLiveIds.delete(userId);
+  if (target) {
+    const observed = monitorObservedLiveIds.get(userId);
+    if (liveId && observed) observed.delete(liveId);
+    else monitorObservedLiveIds.delete(userId);
+  }
   return getMonitorState();
 });
 
@@ -4431,7 +4435,7 @@ async function listCaptureLibraryWithProfiles() {
     if (!byName.has(label)) byName.set(label, normalizedId);
     else if (byName.get(label) !== normalizedId) byName.set(label, ""); // 同名アカウントは紐付けない
   }
-  for (const target of getMonitorSettings().targets) addKnownName(target.name, target.userId);
+  for (const target of getMonitorSettings().targets) { if (monitorTargetKind(target.userId) === "user") addKnownName(target.name, target.userId); }
   for (const article of listBroadcastArticles().items) {
     addKnownName(article.broadcasterName, article.broadcasterId);
   }

@@ -94,7 +94,7 @@ test("invalid timestamps and old snapshots cannot authorize automatic recording"
   assert.equal(fresh({dataAt:new Date(now).toISOString(),stale:true},now),false);
 });
 
-test("ranking monitor registration uses only verified official user identity",async()=>{
+test("ranking monitor registration uses verified user or channel identity",async()=>{
   const {resolveRankingMonitorTarget}=require("../electron/live-ranking.cjs");
   const actual={liveId:"lv123456",broadcasterType:"user",broadcasterId:"123456",broadcasterName:"公式確認名"};
   const resolved=await resolveRankingMonitorTarget("lv123456",async id=>{
@@ -102,7 +102,8 @@ test("ranking monitor registration uses only verified official user identity",as
     return actual;
   });
   assert.deepEqual(resolved,{userId:"123456",name:"公式確認名"});
-  for(const page of [null,{...actual,broadcasterType:"channel"},{...actual,broadcasterType:"official"},{...actual,broadcasterType:""},{...actual,liveId:"lv234567"},{...actual,broadcasterId:"invalid"},{...actual,broadcasterName:""}]){
+  assert.deepEqual(await resolveRankingMonitorTarget("lv123456",async()=>({...actual,broadcasterType:"channel"})),{userId:"ch123456",name:"公式確認名"});
+  for(const page of [null,{...actual,actualLiveId:"lv234567"},{...actual,broadcasterType:"official"},{...actual,broadcasterType:""},{...actual,liveId:"lv234567"},{...actual,broadcasterId:"invalid"},{...actual,broadcasterName:""}]){
     await assert.rejects(resolveRankingMonitorTarget("lv123456",async()=>page),/確認できません/);
   }
   let requested=false;
@@ -878,7 +879,7 @@ test("ranking profile opens only through official verified program identity",()=
  const main=fs.readFileSync(path.join(__dirname,"..","electron/main.cjs"),"utf8");
  const preload=fs.readFileSync(path.join(__dirname,"..","electron/preload.cjs"),"utf8");
  const renderer=fs.readFileSync(path.join(__dirname,"..","renderer.js"),"utf8");
- assert.match(main,/ipcMain\.handle\("ranking:open-user-profile", async \(_event, liveId\) => \{\s*const \{userId\}=await resolvePublicRankingUser\(liveId\);\s*const profileUrl=nicoUserPageUrl\(userId\);/);
+ assert.match(main,/ipcMain\.handle\("ranking:open-user-profile", async \(_event, liveId\) => \{\s*const \{userId\}=await resolvePublicRankingUser\(liveId\);\s*const profileUrl=monitorTargetKind\(userId\) === "channel" \? "https:\/\/ch\.nicovideo\.jp\/" \+ userId : nicoUserPageUrl\(userId\);/);
  assert.match(preload,/openRankingUserProfile: \(liveId\) => ipcRenderer\.invoke\("ranking:open-user-profile",liveId\)/);
  assert.match(renderer,/api\.openRankingUserProfile\(item\.liveId\)/);
 });

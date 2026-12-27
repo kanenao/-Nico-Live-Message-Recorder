@@ -888,13 +888,18 @@ async function resolveRankingMonitorTarget(value, fetchProgram) {
   const id=String(value??"").trim().toLowerCase();
   if(!/^lv\d{5,15}$/.test(id))throw Error("正しい放送IDを指定してください。");
   const page=await fetchProgram(id);
-  if(!page||String(page.liveId).toLowerCase()!==id||
-     String(page.broadcasterType||"").trim().toLowerCase()!=="user"){
-    throw Error("公式番組情報からユーザー配信者を確認できません。チャンネル・公式放送は登録対象外です。");
+  if(!page||String(page.liveId).toLowerCase()!==id||page.actualLiveId&&page.actualLiveId!==id){
+    throw Error("公式番組情報から放送IDを確認できません。");
   }
-  const userId=String(page.broadcasterId??"").trim();
+  const type=String(page.broadcasterType||"").trim().toLowerCase();
+  const providerId=String(page.broadcasterId??"").trim();
   const name=clean(page.broadcasterName,80);
-  if(!/^\d{5,15}$/.test(userId)||!name)throw Error("配信者のユーザーID・名前を確認できません。");
-  return {userId,name};
+  if(type==="channel"&&/^(?:ch)?[1-9]\d{0,14}$/i.test(providerId)&&name){
+    return {userId:"ch"+providerId.replace(/^ch/i,""),name};
+  }
+  if(type!=="user"||!/^\d{5,15}$/.test(providerId)||!name){
+    throw Error("公式番組情報からユーザーまたはチャンネルIDを確認できません。個別の番組URLを登録してください。");
+  }
+  return {userId:providerId,name};
 }
 module.exports={SOURCES,REFRESH_MS,selectRankingVideoFrame,applyCompositeScores,createRankingActivityTracker,parseRankingPage,extractJsonRows,buildRanking,fetchSource,createRankingService,resolveRankingMonitorTarget,rankingImageUrl,parseOfficialRankingDetails,createRankingDetailEnricher,fetchOfficialRankingProfileIcon,programThumbnailCandidates,fetchUserRankingThumbnails,fetchOfficialRankingDetails,rankingListingImage,officialOgImage,parseNicoFeedImages,fetchNicoFeedImages,mergeNicoFeedImages,parseRankingCardImages,fetchRankingCardImages,parseChikuwaUserHints,rankingChannelOwner,isRankingBrandImage,fetchChannelListingImages,directRankingImageUrl,parseNicoRanCards};

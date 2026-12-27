@@ -296,3 +296,98 @@ test("mapWithConcurrency accepts an empty list and rejects a missing mapper", as
   assert.deepEqual(await mapWithConcurrency([], 4, async (value) => value), []);
   await assert.rejects(mapWithConcurrency([1], 1, null), /mapper/);
 });
+
+const { normalizeMonitorTargetId, normalizeStoredMonitorTarget, monitorTargetKind, fetchMonitorProgramStatus } = require("../electron/monitor.cjs");
+test("monitor IDs accept channel, reservation and user URLs without collisions", () => {
+  assert.equal(normalizeMonitorTargetId("https://ch.nicovideo.jp/ch123456/live"), "ch123456");
+  assert.equal(normalizeMonitorTargetId("CH123456"), "ch123456");
+  assert.equal(normalizeMonitorTargetId("https://live.nicovideo.jp/watch/lv123456?ref=foo"), "lv123456");
+  assert.equal(normalizeMonitorTargetId("123456"), "123456");
+  assert.equal(monitorTargetKind("ch123456"), "channel");
+  assert.equal(monitorTargetKind("lv123456"), "program");
+  assert.throws(() => normalizeMonitorTargetId("https://example.com/https://ch.nicovideo.jp/ch123456"));
+  assert.throws(() => normalizeMonitorTargetId("https://live.nicovideo.jp.evil.test/watch/lv123456"));
+  assert.throws(() => normalizeMonitorTargetId("https://ch.nicovideo.jp/ch123456evil"));
+});
+test("legacy user and new prefixed IDs survive saving and reload", () => {
+  for (const userId of ["48495285", "ch123456", "lv123456"]) {
+    assert.deepEqual(normalizeStoredMonitorTarget({userId, name:"登録枠", enabled:false, lastProgramId:"lv987654"}),
+      {userId, name:"登録枠", enabled:false, lastProgramId:"lv987654"});
+  }
+  assert.equal(normalizeStoredMonitorTarget({userId:"bad"}), null);
+});
+test("channel history uses numeric providerId and channel providerType with reserved and multiple LIVE slots", async () => {
+  const result = await fetchUserBroadcastStatus("ch123456", {fetchImpl: async (url) => {
+    assert.equal(url.pathname, "/front/api/v1/user-broadcast-history");
+    assert.equal(url.searchParams.get("providerType"), "channel");
+    assert.equal(url.searchParams.get("providerId"), "123456");
+    return {ok:true, json:async()=>({data:{programsList:[
+      {id:"lv123459", status:"RESERVED", beginTime:1794400000},
+      {id:"lv123458", status:"ON_AIR"},
+      {id:"lv123457", status:"ON_AIR"},
+      {id:"lv123456", status:"ENDED", isOnAir:true}
+    ]}})};
+  }});
+  assert.deepEqual(result.lives.map(p=>p.liveId), ["lv123458","lv123457"]);
+  assert.deepEqual(result.upcoming.map(p=>p.liveId), ["lv123459"]);
+  assert.equal(result.upcoming[0].startedAt, new Date(1794400000*1000).toISOString());
+});
+test("future reservation ahead of current user stream does not mask current LIVE", async () => {
+  const result = await fetchUserBroadcastStatus("48495285", {fetchImpl: async()=>({ok:true,json:async()=>({data:{programsList:[
+    {id:"lv123459", status:"BEFORE_OPEN"},
+    {id:"lv123458", status:"ON_AIR"}
+  ]}})})});
+  assert.equal(result.live.liveId, "lv123458");
+  assert.equal(result.upcoming[0].liveId, "lv123459");
+});
+test("reservation waits for explicit LIVE even after planned start; ended slot never starts", async () => {
+  const liveId = "lv123456";
+  for (const [programStatus, live, upcoming] of [["BEFORE_OPEN", false, 1], ["ON_AIR", true, 0], ["ENDED", false, 0], ["CANCELLED",false,0]]) {
+    const result=await fetchMonitorProgramStatus(liveId, async id=>({liveId:id, actualLiveId:id,
+      programStatus, beginAt:"2020-01-01T00:00:00Z", broadcasterType:"channel", broadcasterId:"123456"}));
+    assert.equal(result.isLive, live);
+    assert.equal(result.upcoming.length, upcoming);
+    assert.equal(result.latest.broadcasterId, "");
+  }
+});
+test("unknown status, mismatched watch page and invalid history are errors, not offline", async () => {
+  await assert.rejects(fetchMonitorProgramStatus("lv123456", async id=>({liveId:id, programStatus:"unknown"})), /放送状態/);
+  await assert.rejects(fetchMonitorProgramStatus("lv123456", async id=>({liveId:id, actualLiveId:"lv999999",programStatus:"ON_AIR"})), /番組ID/);
+  await assert.rejects(fetchUserBroadcastStatus("ch123456", {fetchImpl:async()=>({ok:true,json:async()=>({data:{unexpected:[]}})})}), /形式/);
+});
+test("queued recording selects only a fresh registered live program, including overlapping targets", () => {
+  const fs=require("node:fs"),vm=require("node:vm");
+  const src=fs.readFileSync(require("node:path").join(__dirname,"../renderer.js"),"utf8");
+  const select=vm.runInNewContext(src.slice(src.indexOf("function selectMonitorQueuedProgram("),src.indexOf("async function processMonitorAutoQueue("))+"\nselectMonitorQueuedProgram");
+  const now=Date.parse("2026-12-27T00:00:00Z"),liveId="lv123456";
+  const slot={liveId,userId:"ch123456"};
+  const settings={intervalSeconds:10,targets:[{userId:"ch123456",enabled:true},{userId:liveId,enabled:true}]};
+  const statuses=new Map([["ch123456",{isLive:true,checkedAt:new Date(now).toISOString(),livePrograms:[slot]}]]);
+  assert.equal(select({liveId},settings,statuses,now),slot);
+  assert.equal(select({liveId},settings,statuses,now+60000),undefined);
+  statuses.get("ch123456").isLive=false;
+  assert.equal(select({liveId},settings,statuses,now),undefined);
+  const direct={liveId,userId:liveId};
+  statuses.set(liveId,{isLive:true,checkedAt:new Date(now).toISOString(),livePrograms:[direct]});
+  assert.equal(select({liveId},settings,statuses,now),direct);
+  settings.targets[1].enabled=false;
+  assert.equal(select({liveId},settings,statuses,now),undefined);
+});
+
+test("actual watch-page metadata distinguishes reserved, live, ended, and mismatched IDs", async () => {
+  const fs=require("node:fs"),vm=require("node:vm"),path=require("node:path");
+  const src=fs.readFileSync(path.join(__dirname,"../electron/timeshift-comments.cjs"),"utf8");
+  const parse=vm.runInNewContext(src.slice(src.indexOf("function decodeHtmlEntities("),src.indexOf("async function fetchTimeshiftProgramPage("))+"\nparseTimeshiftWatchPage");
+  const id="lv123456";
+  const page = (status,actualId=id) => '<div id="embedded-data" data-props="'+JSON.stringify({program:{
+    nicoliveProgramId:actualId, title:"予約枠", status, beginTime:1794400000,
+    supplier:{name:"公式チャンネル",programProviderId:"123456",programProviderType:"channel"}
+  }}).replaceAll('"',"&quot;")+'"></div>';
+  const pending=await fetchMonitorProgramStatus(id,async()=>parse(page("BEFORE_START"),id));
+  assert.equal(pending.isLive,false);
+  assert.equal(pending.upcoming[0].title,"予約枠");
+  assert.equal(pending.upcoming[0].startedAt,new Date(1794400000*1000).toISOString());
+  assert.equal((await fetchMonitorProgramStatus(id,async()=>parse(page("ON_AIR"),id))).isLive,true);
+  assert.equal((await fetchMonitorProgramStatus(id,async()=>parse(page("ENDED"),id))).latest.isEnded,true);
+  await assert.rejects(fetchMonitorProgramStatus(id,async()=>parse(page("ON_AIR","lv123457"),id)),/番組ID/);
+});

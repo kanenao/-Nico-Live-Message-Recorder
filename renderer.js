@@ -517,7 +517,7 @@ function updateMetadata(metadata) {
       ...currentCaptureTarget,
       name: currentProgramMetadata.broadcasterName || currentCaptureTarget.name || "",
       displayName: currentProgramMetadata.broadcasterName || currentCaptureTarget.displayName || "",
-      userId: currentProgramMetadata.broadcasterId || currentCaptureTarget.userId || "",
+      userId: currentCaptureTarget.isAutomaticRecording ? currentCaptureTarget.userId : currentProgramMetadata.broadcasterId || currentCaptureTarget.userId || "",
       startedAt: currentProgramMetadata.startedAt || currentCaptureTarget.startedAt || "",
       title: currentProgramMetadata.title || currentCaptureTarget.title || "",
       viewerCount: currentProgramMetadata.viewerCount ?? currentCaptureTarget.viewerCount
@@ -1080,8 +1080,10 @@ function getLiveBroadcastItems() {
   const targets = Array.isArray(monitorSettings.targets) ? monitorSettings.targets : [];
   for (const target of targets) {
     const status = monitorStatuses.get(target.userId);
-    if (!status || !status.isLive || status.error || !status.liveId) continue;
-    byLiveId.set(status.liveId, { ...status, isRecording: false });
+    if (!status || !status.isLive || status.error || !target.enabled) continue;
+    for (const program of status.livePrograms || [status]) {
+      if (program.liveId) byLiveId.set(program.liveId, { ...program, isRecording: false });
+    }
   }
   const activeCapture = currentCaptureTarget && currentCaptureTarget.liveId &&
     (recordStartInProgress || Boolean(recordStartedAt) ||
@@ -1262,7 +1264,8 @@ function renderLiveBroadcasts() {
       liveId: status.liveId,
       title: status.title,
       name: status.name,
-      userId: status.userId
+      userId: monitorBroadcasterId(status),
+      broadcasterId: monitorBroadcasterId(status)
     }));
 
     const watch = document.createElement("button");
@@ -1340,6 +1343,7 @@ function renderMonitorState(payload) {
   const stopButton = byId("monitor-stop-button");
   const running = Boolean(payload.running);
   monitorIsRunning = running;
+  if (!running) { monitorAutoQueue.length = 0; monitorHandledDetections.clear(); }
   state.textContent = payload.state === "checking"
     ? "配信状況を確認中…"
     : running ? "監視中" : "監視停止中";
@@ -1359,6 +1363,17 @@ function renderMonitorState(payload) {
   }
   renderLiveBroadcasts();
   renderDashboardStats();
+}
+
+function monitorTargetLabel(id) {
+  const value = String(id || "");
+  return value.startsWith("ch") ? "チャンネル " + value : value.startsWith("lv") ? "予約番組 " + value : "ユーザー " + value;
+}
+function monitorTargetDisplayId(id) {
+  return /^(ch|lv)/.test(String(id)) ? String(id) : "user/" + id;
+}
+function monitorBroadcasterId(target) {
+  return target.broadcasterId || (/^\d{5,15}$/.test(String(target.userId || "")) ? target.userId : "");
 }
 
 function renderMonitorTargets() {
@@ -1385,15 +1400,38 @@ function renderMonitorTargets() {
     const main = document.createElement("div");
     main.className = "monitor-target-main";
     const name = document.createElement("strong");
-    name.textContent = target.name || ("ユーザー " + target.userId);
+    name.textContent = target.name || status?.name || monitorTargetLabel(target.userId);
     const id = document.createElement("span");
-    id.textContent = "user/" + target.userId;
+    id.textContent = monitorTargetDisplayId(target.userId);
     const detail = document.createElement("small");
     detail.className = "monitor-target-detail";
     detail.textContent = status && status.isLive
       ? (status.title || "番組タイトル未取得") + " · 開始 " + formatBroadcastStart(status.startedAt)
       : status && status.error ? status.error : (status && status.checkedAt ? "現在オフライン" : "配信状況を確認すると詳細を表示します");
+    if (status?.isEnded) detail.textContent = (status.title || "番組") + " · 終了済み";
+    if (status?.partial) detail.textContent += " · 予約一覧の取得は一部失敗";
     main.append(name, id, detail);
+    for (const slot of status?.upcoming || []) {
+      const reservation = document.createElement("small");
+      reservation.className = "monitor-target-detail";
+      reservation.textContent = "予約枠 " + slot.liveId + " · " + (slot.title || "") +
+        " · 開始予定 " + formatBroadcastStart(slot.startedAt);
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "button button-quiet button-small";
+      open.textContent = "番組ページ";
+      open.addEventListener("click", () => api.openWatch(slot.liveId).catch(error => showToast(error.message, true)));
+      main.append(reservation, open);
+      if (slot.liveId !== target.userId && !targets.some(item => item.userId === slot.liveId)) {
+        const add = document.createElement("button");
+        add.type = "button"; add.className = "button button-outline button-small";
+        add.textContent = "この枠も個別監視";
+        add.addEventListener("click", async () => {
+          try { applyMonitorState(await api.addMonitorTarget({ userId: slot.liveId, name: slot.title })); }
+          catch (error) { showToast(error.message || "予約枠を追加できませんでした。", true); }
+        });
+        main.append(add);
+      }
+    }
     if(status?.isLive&&!status.error&&status.liveId)main.appendChild(createLiveRankingLabel(status.liveId));
 
     const statusLabel = document.createElement("span");
@@ -1408,6 +1446,10 @@ function renderMonitorTargets() {
         (status.isFollowerOnly ? " · フォロー限定" : "");
       statusLabel.title = (status.title || "") +
         (status.detectionSource ? " / 検知元：" + status.detectionSource : "");
+    } else if (status?.isEnded) {
+      statusLabel.textContent = "終了済み";
+    } else if (status?.upcoming?.length) {
+      statusLabel.textContent = "予約待機中 (" + status.upcoming.length + "件)";
     } else if (status && status.checkedAt) {
       statusLabel.textContent = "待機中";
     } else {
@@ -1739,14 +1781,14 @@ async function saveSettings() {
 }
 
 function handleMonitorLiveDetected(payload) {
-  if (!payload || !payload.liveId) return;
-  const detectionKey = String(payload.userId || "") + ":" + String(payload.liveId);
+  if (!payload || !payload.liveId || !monitorIsRunning) return;
+  const detectionKey = String(payload.liveId);
   if (monitorHandledDetections.has(detectionKey)) return;
   monitorHandledDetections.add(detectionKey);
   while (monitorHandledDetections.size > 250) {
     monitorHandledDetections.delete(monitorHandledDetections.values().next().value);
   }
-  const label = (payload.name || ("ユーザー " + payload.userId)) +
+  const label = (payload.name || monitorTargetLabel(payload.userId)) +
     " の配信開始を検知：" + payload.liveId +
     (payload.title ? "「" + payload.title + "」" : "") +
     (payload.source ? "（" + payload.source + "）" : "") +
@@ -1764,13 +1806,40 @@ function handleMonitorLiveDetected(payload) {
   processMonitorAutoQueue();
 }
 
+function selectMonitorQueuedProgram(queued, settings, statuses, now = Date.now()) {
+  const maxAge = Math.max(30000, (settings.intervalSeconds || 10) * 1500 + 10000);
+  return (settings.targets || []).filter(item => item.enabled).map(item => statuses.get(item.userId))
+    .filter(status => {
+      const age = now - Date.parse(status?.checkedAt);
+      return status?.isLive && !status.error && age >= 0 && age <= maxAge;
+    })
+    .flatMap(status => status.livePrograms || [status]).find(program => program.liveId === queued.liveId);
+}
+
 async function processMonitorAutoQueue() {
   if (recordStartInProgress || currentRecordingIsChase) return;
   if (monitorAutoProcessing || monitorAutoQueue.length === 0) return;
+  if (!monitorIsRunning || !monitorSettings.autoRecord) { monitorAutoQueue.length = 0; return; }
   // Never interrupt an existing manual or automatic recording.
   if (captureStopInProgress || recordButton.disabled || recordStartedAt) return;
 
-  const target = monitorAutoQueue.shift();
+  let target;
+  while (monitorAutoQueue.length) {
+    const queued = monitorAutoQueue.shift();
+    // A channel and the individual reservation can refer to the same show.
+    // Select a still-registered target with a confirmed on-air status.
+    const matched = selectMonitorQueuedProgram(queued, monitorSettings, monitorStatuses);
+    if (matched) { target = { ...queued, ...matched }; break; }
+    monitorHandledDetections.delete(String(queued.liveId));
+    // Re-arm on next status check instead of starting a potentially ended show.
+    for (const item of monitorSettings.targets || []) {
+      const status = monitorStatuses.get(item.userId);
+      if (item.enabled && (item.userId === queued.userId ||
+          (status?.livePrograms || []).some(program => program.liveId === queued.liveId))) {
+        void api.retryMonitorTarget({ userId: item.userId, liveId: queued.liveId }).catch(() => {});
+      }
+    }
+  }
   if (!target || !target.liveId) return;
   monitorAutoProcessing = true;
   if (recordButton) recordButton.disabled = true;
@@ -1788,7 +1857,7 @@ async function processMonitorAutoQueue() {
       title: target.title || "",
       programTitle: target.title || "",
       broadcasterName: target.displayName || target.name || "",
-      broadcasterId: target.broadcasterId || target.userId || "",
+      broadcasterId: monitorBroadcasterId(target),
       startedAt: target.startedAt || ""
     };
     currentCaptureTarget = { ...target, liveId, isAutomaticRecording: true, isManualRecording: false };
@@ -1803,7 +1872,7 @@ async function processMonitorAutoQueue() {
     setConnection("connecting");
     const capture = await api.startCapture(liveId, monitorSettings.quality || "best", {
       displayName: target.displayName || target.name || "",
-      broadcasterId: target.broadcasterId || target.userId || "",
+      broadcasterId: monitorBroadcasterId(target),
       programTitle: target.title || "",
       startedAt: target.startedAt || ""
     });
@@ -1835,7 +1904,7 @@ async function processMonitorAutoQueue() {
     setConnection("error");
     currentCaptureTarget = null;
     renderSessionProgramInfo();
-    monitorHandledDetections.delete(String(target.userId || "") + ":" + String(target.liveId || ""));
+    monitorHandledDetections.delete(String(target.liveId || ""));
     await api.retryMonitorTarget({
       userId: target.userId,
       liveId: target.liveId
@@ -1919,7 +1988,8 @@ function rankingStatusText(snapshot,visibleCount,now=Date.now()) {
     !fresh?"更新待ち / 古いデータ（録画画面で再確認）":
     (snapshot.partial?"一部取得不可 / ":"")+"取得範囲 "+total+"番組";
   const ageLabel=Number.isFinite(age)&&age>=0?" ／ "+Math.floor(age/1000)+"秒前":"";
-  return state+" ／ "+checked+ageLabel+" ／ 上位 "+topCount+"/100件 ／ 表示 "+visibleCount+"件";
+  const mode=snapshot.sharedRankingMode==="home"?"自宅サーバー（Cloudflare経由）":snapshot.sharedRankingMode==="cloud"?"Cloudflare通常（アプリ採点）":snapshot.sharedRankingMode==="local"?"アプリ独自取得":"取得元未確認";
+  return mode+" ／ "+(snapshot.sharedLimited?"共有API制限・再試行待ち ／ ":snapshot.sharedUnavailable?"共有API停止・代替取得 ／ ":"")+state+" ／ "+checked+ageLabel+" ／ 上位 "+topCount+"/100件 ／ 表示 "+visibleCount+"件";
 }
 function liveRankingLabel(snapshot, liveId, now=Date.now()) {
   const id=String(liveId||"").trim().toLowerCase();
@@ -1955,7 +2025,7 @@ async function registerRankingMonitor(item) {
     const note=monitorSettings.autoRecord
       ?"現在の設定では、監視中に放送を検知すると自動録画される場合があります。"
       :"監視の開始・自動録画設定は変更しません。";
-    if(!window.confirm(target.name+"（user/"+target.userId+"）を監視リストに登録しますか？\n"+note))return;
+    if(!window.confirm(target.name+"（"+monitorTargetDisplayId(target.userId)+"）を監視リストに登録しますか？\n"+note))return;
     applyMonitorState(await api.addMonitorTarget(target));
     addMonitorActivity(target.name+" をランキングから監視リストに追加しました。");
     showToast("監視リストに登録しました。");
@@ -2129,6 +2199,7 @@ function rankingMediaKey(item, now=Date.now()) {
   return JSON.stringify([item.thumbnailUrl||"",item.thumbnailCandidates||[],item.thumbnailRevision||0,fresh?item.videoFrameAt:null]);
 }
 function rankingScoreBreakdown(item) {
+  if(item.scoreMethod==="shared-home")return {summary:"自宅サーバーの総合勢い",detail:"ホームページと同じ0〜100の採点・順位を使用。各指標の配点内訳は配信されていません。"};
   const names={points:"勢い",visitors:"来場者",comments:"コメント",commentRate:"コメント増加/分",visitorRate:"来場者増加/分",activePeople:"アクティブ",adPoints:"広告",giftPoints:"ギフト"};
   const weights=item.scoreWeights||{},parts=item.scoreParts||{};
   const entries=Object.keys(names).map(key=>({key,label:names[key],weight:Number.isFinite(weights[key])?weights[key]:null,points:Number.isFinite(parts[key])?parts[key]:null}));
@@ -2139,7 +2210,7 @@ function rankingScoreBreakdown(item) {
 }
 function rankingRowKey(item, mediaKey, busy, fresh, pending, isRecording, commentState) {
   return JSON.stringify([item.liveId,item.rank,item.rankChange,item.rankNew,item.previousRank,item.rankHistory,
-    item.title,item.name,item.broadcasterId,item.startedAt,mediaKey,item.compositeScore,item.scoreCoverage,item.scoreMethod,item.scorePolicy,item.scoreParts,
+    item.title,item.name,item.broadcasterId,item.startedAt,mediaKey,item.sharedRankingMode,item.compositeScore,item.scoreCoverage,item.scoreMethod,item.scorePolicy,item.scoreParts,item.scoreProvisional,
     item.points,item.pointDelta,item.visitors,item.visitorDelta,item.comments,item.commentDelta,
     item.commentRate,item.commentRateSourceCount,item.activePeople,item.activePeopleComplete,item.publicActive10m,item.activityStatus,item.adPoints,item.giftPoints,item.giftObservedPoints,item.giftObservedCount,item.giftObservationComplete,
     busy,fresh,pending,isRecording,commentState]);
@@ -2216,7 +2287,7 @@ function renderIndependentRanking() {
   const all = rankingTopRows(rankingSnapshot.rows);
   const rows = all.filter(item => [item.title,item.name,item.liveId].some(v=>String(v||"").toLowerCase().includes(q)));
   const key = item => sort === "startedAt" ? (Date.parse(item.startedAt)||null) : item[sort];
-  rows.sort((a,b)=>(key(b)??-1)-(key(a)??-1)||a.rank-b.rank);
+  rows.sort((a,b)=>sort==="compositeScore"&&rankingSnapshot.sharedRankingMode==="home"?a.rank-b.rank:(key(b)??-1)-(key(a)??-1)||a.rank-b.rank);
   const busy = captureStopInProgress || recordStartInProgress || Boolean(recordStartedAt) ||
     videoCaptureState === "recording" || videoCaptureState === "stopping" || monitorAutoProcessing;
   for (const item of rows) {
@@ -2291,7 +2362,7 @@ function renderIndependentRanking() {
     picture.title="番組映像プレビューを開く";
     picture.setAttribute("role","button");picture.tabIndex=0;
     const openPicture=()=>Promise.resolve().then(()=>api.openLivePreview(item.liveId)).catch(error=>showToast(error.message||"プレビューを開けませんでした。",true));
-    attachRankingHoverPreview(picture,item.liveId);
+    if(!item.sharedRankingMode)attachRankingHoverPreview(picture,item.liveId);
     picture.addEventListener("click",openPicture);
     picture.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();openPicture();}});
     }
@@ -2300,7 +2371,7 @@ function renderIndependentRanking() {
     info.appendChild(identity);
     const score=rankingCell(tr,rankingNumber(item.compositeScore),"ranking-points ranking-total-score");
     const coverage=document.createElement("small");coverage.className="ranking-delta";
-    coverage.textContent=(item.scoreMethod==="ollama"?"AI":"統計")+" · "+rankingNumber(item.scoreCoverage)+"%";
+    coverage.textContent=(item.scoreMethod==="shared-home"?"サーバー":item.scoreMethod==="ollama"?"AI":"統計")+" · "+(Number.isFinite(item.scoreCoverage)?rankingNumber(item.scoreCoverage)+"%":"未確認")+(item.scoreProvisional?"・暫定":"");
     score.appendChild(coverage);
     const breakdown=rankingScoreBreakdown(item);
     score.title=breakdown.summary+"\n"+breakdown.detail;
@@ -2328,7 +2399,7 @@ function renderIndependentRanking() {
     if(Number.isFinite(item.publicActive10m)){
       const publicNote=document.createElement("small");publicNote.className="ranking-delta";
       publicNote.textContent="公開10分 "+rankingNumber(item.publicActive10m)+"人";
-      publicNote.title="nico-ran.stream掲載値。アプリの5分間コメント観測とは別集計。";
+      publicNote.title=item.sharedRankingMode?"共有サーバーの直近10分集計。アプリの5分間コメント観測とは別集計。":"nico-ran.stream掲載値。アプリの5分間コメント観測とは別集計。";
       if(!Number.isFinite(item.activePeople))activeCell.textContent="";
       activeCell.appendChild(publicNote);
     }else if(!Number.isFinite(item.activePeople))activeCell.classList.add("ranking-missing");
